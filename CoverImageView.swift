@@ -1,12 +1,17 @@
 import Cocoa
 
 private let iTunesCoverSize: CGFloat = 300
+private let filenamesPboardType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
 
 @objc(CoverImageView)
 class CoverImageView: NSView {
 
     @objc var coverImage: NSImage? {
-        didSet { updateScaledImage() }
+        get { _coverImage }
+        set {
+            _coverImage = newValue
+            updateScaledImage()
+        }
     }
 
     @objc var coverImageFilename: String? {
@@ -17,9 +22,9 @@ class CoverImageView: NSView {
             }
             guard let img = NSImage(contentsOfFile: path) else {
                 coverImageFilename = nil
+                coverImage = nil
                 return
             }
-            // Avoid infinite didSet loop by setting coverImage directly
             _coverImage = img
             updateScaledImage()
         }
@@ -50,7 +55,8 @@ class CoverImageView: NSView {
             .font: NSFont(name: "Helvetica", size: 24) ?? NSFont.systemFont(ofSize: 24),
             .paragraphStyle: style
         ]
-        registerForDraggedTypes([.tiff, NSPasteboard.PasteboardType("NSFilenamesPboardType")])
+        let imageTypes = NSImage.imageTypes.map { NSPasteboard.PasteboardType($0) }
+        registerForDraggedTypes([.fileURL, filenamesPboardType] + imageTypes)
     }
 
     @objc func resetImage() {
@@ -69,19 +75,28 @@ class CoverImageView: NSView {
     }
 
     private func updateScaledImage() {
-        let image = coverImage ?? _coverImage
-        guard let image else {
+        guard let image = _coverImage,
+              let copy = image.copy() as? NSImage else {
             scaledImage = nil
             needsDisplay = true
             return
         }
-        let copy = image.copy() as! NSImage
         guard let rep = copy.representations.first else {
             scaledImage = copy
             needsDisplay = true
             return
         }
-        let origSize = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+        let origSize: NSSize
+        if rep.pixelsWide > 0 && rep.pixelsHigh > 0 {
+            origSize = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+        } else {
+            origSize = copy.size
+        }
+        guard origSize.width > 0 && origSize.height > 0 else {
+            scaledImage = copy
+            needsDisplay = true
+            return
+        }
         copy.size = origSize
 
         if origSize.width > iTunesCoverSize || origSize.height > iTunesCoverSize {
@@ -104,7 +119,6 @@ class CoverImageView: NSView {
         } else {
             scaledImage = copy.copy() as? NSImage
         }
-        _coverImage = image
         needsDisplay = true
     }
 
@@ -157,16 +171,41 @@ class CoverImageView: NSView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard sender.draggingSource as? NSView !== self else { return [] }
         let pb = sender.draggingPasteboard
-        let types: [NSPasteboard.PasteboardType] = [.tiff, .init("NSFilenamesPboardType")]
-        guard let type = pb.availableType(from: types),
-              pb.data(forType: type) != nil else { return [] }
-        if type == .init("NSFilenamesPboardType") {
-            let files = pb.propertyList(forType: type) as? [String] ?? []
-            if files.count > 1 { return [] }
+        if let items = pb.pasteboardItems, items.count > 1 { return [] }
+
+        let canReadFileURL = pb.canReadObject(forClasses: [NSURL.self],
+                                              options: [.urlReadingFileURLsOnly: true])
+        let canReadImage = pb.canReadObject(forClasses: [NSImage.self], options: nil)
+        let canReadLegacyFiles: Bool = {
+            guard !canReadFileURL,
+                  pb.availableType(from: [filenamesPboardType]) != nil else {
+                return false
+            }
+            if let files = pb.propertyList(forType: filenamesPboardType) as? [String] {
+                return files.count == 1
+            }
+            return true
+        }()
+
+        guard canReadFileURL || canReadImage || canReadLegacyFiles else { return [] }
+
+        let mask = sender.draggingSourceOperationMask
+        let operation: NSDragOperation
+        if mask.contains(.generic) {
+            operation = .generic
+        } else if mask.contains(.copy) {
+            operation = .copy
+        } else if mask.contains(.link) {
+            operation = .link
+        } else if mask.contains(.move) {
+            operation = .move
+        } else {
+            return []
         }
+
         highlighted = true
         needsDisplay = true
-        return .generic
+        return operation
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -177,24 +216,49 @@ class CoverImageView: NSView {
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer {
+            highlighted = false
+            needsDisplay = true
+        }
         let pb = sender.draggingPasteboard
-        let types: [NSPasteboard.PasteboardType] = [.tiff, .init("NSFilenamesPboardType")]
-        guard let type = pb.availableType(from: types),
-              pb.data(forType: type) != nil else { return false }
 
-        if type == .tiff {
-            guard let data = pb.data(forType: .tiff),
-                  let img = NSImage(data: data) else { return false }
+        if let urls = pb.readObjects(forClasses: [NSURL.self],
+                                     options: [.urlReadingFileURLsOnly: true]) as? [NSURL],
+           !urls.isEmpty {
+            guard urls.count == 1 else { return false }
+            let path = (urls[0].filePathURL ?? (urls[0] as URL)).path
+            if NSImage(contentsOfFile: path) != nil {
+                coverImageFilename = path
+                return _coverImage != nil
+            }
+        }
+
+        if pb.availableType(from: [filenamesPboardType]) != nil,
+           let files = pb.propertyList(forType: filenamesPboardType) as? [String],
+           !files.isEmpty {
+            guard files.count == 1, let path = files.first else { return false }
+            if NSImage(contentsOfFile: path) != nil {
+                coverImageFilename = path
+                return _coverImage != nil
+            }
+        }
+
+        if let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let img = images.first {
             resetImage()
             _coverImage = img
             updateScaledImage()
-        } else {
-            guard let files = pb.propertyList(forType: type) as? [String],
-                  let path = files.first else { return false }
-            coverImageFilename = path
-            if _coverImage == nil { return false }
+            return true
         }
-        return true
+
+        if let img = NSImage(pasteboard: pb) {
+            resetImage()
+            _coverImage = img
+            updateScaledImage()
+            return true
+        }
+
+        return false
     }
 
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
